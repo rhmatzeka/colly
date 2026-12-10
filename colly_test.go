@@ -2369,7 +2369,7 @@ func truncatedGzip(t *testing.T, body []byte) []byte {
 	return buf.Bytes()[:buf.Len()/2]
 }
 
-func TestTruncatedGzipBodyKeepsDecompressedContent(t *testing.T) {
+func TestTruncatedGzipBodyReportsErrorWithDecompressedContent(t *testing.T) {
 	page := []byte("<html><body>" + strings.Repeat("<p>colly issue 511</p>", 20000) + "</body></html>")
 	gz := truncatedGzip(t, page)
 
@@ -2393,18 +2393,89 @@ func TestTruncatedGzipBodyKeepsDecompressedContent(t *testing.T) {
 			c := NewCollector()
 			var body []byte
 			c.OnResponse(func(r *Response) {
+				t.Error("OnResponse called for a truncated body")
+			})
+			c.OnError(func(r *Response, err error) {
 				body = r.Body
 			})
-			if err := c.Visit(ts.URL + path); err != nil {
-				t.Fatalf("Visit returned %v, want the decompressed part of the body", err)
+			err := c.Visit(ts.URL + path)
+			if !errors.Is(err, ErrTruncatedBody) || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("Visit returned %v, want %v", err, ErrTruncatedBody)
 			}
 			if len(body) == 0 {
-				t.Fatal("got an empty body")
+				t.Fatal("OnError got an empty body, want the decompressed part")
 			}
 			if !bytes.HasPrefix(page, body) {
 				t.Fatalf("body is not a prefix of the page: %.60q", body)
 			}
 		})
+	}
+}
+
+func TestTruncatedGzipBodyIsNotCached(t *testing.T) {
+	page := []byte("<html><body>" + strings.Repeat("<p>colly issue 511</p>", 20000) + "</body></html>")
+	gz := truncatedGzip(t, page)
+
+	var requests atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		if requests.Add(1) == 1 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+			w.Write(gz)
+			return
+		}
+		zw := gzip.NewWriter(w)
+		zw.Write(page)
+		zw.Close()
+	}))
+	defer ts.Close()
+
+	c := NewCollector(CacheDir(t.TempDir()), AllowURLRevisit())
+	var body []byte
+	c.OnResponse(func(r *Response) {
+		body = r.Body
+	})
+	if err := c.Visit(ts.URL); !errors.Is(err, ErrTruncatedBody) {
+		t.Fatalf("first Visit returned %v, want %v", err, ErrTruncatedBody)
+	}
+	if err := c.Visit(ts.URL); err != nil {
+		t.Fatalf("second Visit returned %v", err)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("server got %d requests, want 2 (the truncated body must not be cached)", got)
+	}
+	if !bytes.Equal(body, page) {
+		t.Fatalf("second Visit got %d bytes, want the complete page (%d bytes)", len(body), len(page))
+	}
+}
+
+func TestMaxBodySizeOnCompressedSitemapIsNotTruncation(t *testing.T) {
+	page := []byte("<urlset>" + strings.Repeat("<url><loc>https://example.com/</loc></url>", 20000) + "</urlset>")
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	zw.Write(page)
+	zw.Close()
+	gz := buf.Bytes()
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(gz)
+	}))
+	defer ts.Close()
+
+	c := NewCollector(MaxBodySize(len(gz) / 2))
+	c.OnResponse(func(r *Response) {
+		t.Error("OnResponse called for a body cut by MaxBodySize")
+	})
+	var body []byte
+	c.OnError(func(r *Response, err error) {
+		body = r.Body
+	})
+	err := c.Visit(ts.URL + "/sitemap.xml.gz")
+	if err == nil || errors.Is(err, ErrTruncatedBody) {
+		t.Fatalf("Visit returned %v, want the decoding error without %v", err, ErrTruncatedBody)
+	}
+	if len(body) != 0 {
+		t.Fatalf("OnError got %d decoded bytes, want none past MaxBodySize", len(body))
 	}
 }
 

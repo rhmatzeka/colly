@@ -233,8 +233,10 @@ func (h *httpBackend) Do(request *http.Request, bodySize int, checkRequestHeader
 	}
 
 	var bodyReader io.Reader = res.Body
+	var limitedReader *io.LimitedReader
 	if bodySize > 0 {
-		bodyReader = io.LimitReader(bodyReader, int64(bodySize))
+		limitedReader = &io.LimitedReader{R: bodyReader, N: int64(bodySize)}
+		bodyReader = limitedReader
 	}
 	// decompressed records whether the body goes through a gzip reader, either
 	// net/http's transparent one or the one set up below.
@@ -265,24 +267,27 @@ func (h *httpBackend) Do(request *http.Request, bodySize int, checkRequestHeader
 		}
 	}
 	body, err := io.ReadAll(bodyReader)
-	if err != nil && !isTruncatedCompressedBody(err, decompressed, body) {
-		return nil, err
+	if err != nil {
+		// A gzip stream cut short by MaxBodySize is not a truncated
+		// response, so it keeps the plain error.
+		limitReached := limitedReader != nil && limitedReader.N <= 0
+		if !decompressed || limitReached || len(body) == 0 || !errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, err
+		}
+		// Some servers end a gzip body early (see issue #511). Keep what
+		// could be decompressed, but report the truncation so callers can
+		// tell and the cache does not store a partial page.
+		return &Response{
+			StatusCode: res.StatusCode,
+			Body:       body,
+			Headers:    &res.Header,
+		}, ErrTruncatedBody
 	}
 	return &Response{
 		StatusCode: res.StatusCode,
 		Body:       body,
 		Headers:    &res.Header,
 	}, nil
-}
-
-// isTruncatedCompressedBody reports whether err only means that a compressed
-// body ended before the end of its gzip stream, after part of it had been
-// decompressed. Some servers send such bodies (see issue #511). Browsers and
-// curl show the content they could decompress instead of failing, so colly
-// keeps it too. A truncated body that is not compressed still returns the
-// error.
-func isTruncatedCompressedBody(err error, decompressed bool, body []byte) bool {
-	return decompressed && len(body) > 0 && errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func (h *httpBackend) Limit(rule *LimitRule) error {
