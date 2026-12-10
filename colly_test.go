@@ -2491,3 +2491,73 @@ func TestTruncatedPlainBodyReturnsError(t *testing.T) {
 		t.Fatalf("Visit returned %v, want %v", err, io.ErrUnexpectedEOF)
 	}
 }
+
+// gzipWithoutTrailerEnd compresses body and drops the last bytes of the gzip
+// trailer, so all of body decodes before the stream ends early.
+func gzipWithoutTrailerEnd(t *testing.T, body []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()[:buf.Len()-4]
+}
+
+func TestTruncatedGzipBodyAsLongAsMaxBodySize(t *testing.T) {
+	page := []byte("hello")
+	gz := gzipWithoutTrailerEnd(t, page)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(gz)
+	}))
+	defer ts.Close()
+
+	// The whole HTTP body fits in each limit, so each is a truncated response.
+	for _, limit := range []int{len(gz), len(gz) + 1} {
+		t.Run(strconv.Itoa(limit), func(t *testing.T) {
+			c := NewCollector(MaxBodySize(limit))
+			var body []byte
+			c.OnError(func(r *Response, err error) {
+				body = r.Body
+			})
+			err := c.Visit(ts.URL + "/sitemap.xml.gz")
+			if !errors.Is(err, ErrTruncatedBody) {
+				t.Fatalf("Visit returned %v, want %v", err, ErrTruncatedBody)
+			}
+			if !bytes.Equal(body, page) {
+				t.Fatalf("OnError got %q, want %q", body, page)
+			}
+		})
+	}
+}
+
+func TestTruncatedGzipBodyGivenToOnErrorIsCappedAtMaxBodySize(t *testing.T) {
+	// It compresses well, so the compressed body fits in MaxBodySize while
+	// its decoded part is far longer.
+	page := bytes.Repeat([]byte("<url><loc>https://example.com/</loc></url>"), 20000)
+	gz := gzipWithoutTrailerEnd(t, page)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(gz)
+	}))
+	defer ts.Close()
+
+	limit := len(gz) + 100
+	c := NewCollector(MaxBodySize(limit))
+	var body []byte
+	c.OnError(func(r *Response, err error) {
+		body = r.Body
+	})
+	err := c.Visit(ts.URL + "/sitemap.xml.gz")
+	if !errors.Is(err, ErrTruncatedBody) {
+		t.Fatalf("Visit returned %v, want %v", err, ErrTruncatedBody)
+	}
+	if len(body) != limit {
+		t.Fatalf("OnError got %d bytes, want MaxBodySize (%d)", len(body), limit)
+	}
+	if !bytes.HasPrefix(page, body) {
+		t.Fatalf("body is not a prefix of the page: %.60q", body)
+	}
+}
